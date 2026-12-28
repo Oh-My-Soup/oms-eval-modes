@@ -2,7 +2,11 @@
 //! `apply_and_snapshot`, `rollback_refinement`), base-system-prompt immutability, secret redaction,
 //! and atomic byte-exact / entry-wise rollback (`CS-84`).
 
-use std::sync::Arc;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Barrier},
+    thread,
+};
 
 use async_trait::async_trait;
 use oms_eval_modes::{
@@ -507,4 +511,463 @@ fn refinement_rejects_prompt_note_marker_injection_and_multiline_titles_without_
     assert_eq!(remaining.len(), 2);
     assert_eq!(remaining[0].id, "alpha");
     assert_eq!(remaining[1].id, "beta");
+}
+
+fn build_multi_store_proposal(tag: &str, include_skill: bool) -> RefinementProposal {
+    let mut ops = vec![
+        RefinementOp {
+            action: RefinementAction::Add,
+            kind: RefinementKind::PromptNote,
+            id: Some(format!("note-{tag}")),
+            title: Some(format!("Note {tag}")),
+            content: Some(format!("Guidance body for {tag}.")),
+            model: None,
+            reason: Some(format!("Concurrent pass {tag}")),
+        },
+        RefinementOp {
+            action: RefinementAction::Add,
+            kind: RefinementKind::Memory,
+            id: Some(format!("mem-{tag}")),
+            title: None,
+            content: Some(format!("Learned lesson for {tag}")),
+            model: None,
+            reason: None,
+        },
+        RefinementOp {
+            action: RefinementAction::Add,
+            kind: RefinementKind::SubagentSpec,
+            id: Some(format!("spec-{tag}")),
+            title: Some(format!("Worker {tag}")),
+            content: Some(format!("Prompt instructions for {tag}.")),
+            model: Some("default-model".to_owned()),
+            reason: None,
+        },
+    ];
+    if include_skill {
+        ops.push(RefinementOp {
+            action: RefinementAction::Add,
+            kind: RefinementKind::SkillDescription,
+            id: Some(format!("skill-{tag}")),
+            title: Some(format!("Skill {tag}")),
+            content: Some(format!("Skill body for {tag}.")),
+            model: None,
+            reason: None,
+        });
+    }
+    RefinementProposal {
+        summary: format!("Concurrent refinement {tag}"),
+        rationale: format!("Automated refinement evidence {tag}"),
+        expected_outcome: Some(format!("Retain {tag} cleanly")),
+        ops,
+    }
+}
+
+fn assert_serial_file_history(
+    entries: &[RefinementLogEntry],
+    file_key: &str,
+    initial_content: Option<&str>,
+    final_content: Option<&str>,
+) {
+    let mut expected_before = initial_content.map(ToOwned::to_owned);
+    for (idx, entry) in entries.iter().enumerate() {
+        let snap = entry.files.get(file_key).unwrap_or_else(|| {
+            panic!(
+                "entry #{idx} (`{}`) missing file snapshot for `{file_key}`",
+                entry.id
+            )
+        });
+        assert_eq!(
+            snap.before, expected_before,
+            "non-serial `before` snapshot for `{file_key}` at entry #{idx} (`{}`)",
+            entry.id
+        );
+        if idx > 0 {
+            let prev = entries[idx - 1].files.get(file_key).unwrap();
+            assert_eq!(
+                snap.before_digest,
+                prev.after_digest,
+                "digest chain break for `{file_key}` between entry #{} and #{idx}",
+                idx - 1
+            );
+        }
+        expected_before.clone_from(&snap.after);
+    }
+    assert_eq!(
+        expected_before.as_deref(),
+        final_content,
+        "final snapshot for `{file_key}` must match current on-disk content"
+    );
+}
+
+#[test]
+fn refinement_concurrent_auto_passes_serialize_all_stores_and_preserve_serial_rollback_history() {
+    const WORKERS: usize = 8;
+
+    let temp = TempDir::new().unwrap();
+    let dirs = RefinementStoreDirs::under(temp.path());
+    let roots = Arc::new(RefinementStoreRoots::open(&dirs).unwrap());
+
+    let seed_agents = "# Project Rules\n\nSeed guidance.\n";
+    let seed_learned = "- Initial handwritten memory\n";
+    std::fs::write(dirs.prompt_notes_dir.join("AGENTS.md"), seed_agents).unwrap();
+    std::fs::write(dirs.memory_dir.join("learned.md"), seed_learned).unwrap();
+
+    let barrier = Arc::new(Barrier::new(WORKERS));
+    let mut handles = Vec::with_capacity(WORKERS);
+    for worker_idx in 0..WORKERS {
+        let shared_roots = Arc::clone(&roots);
+        let shared_barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let tag = format!("worker-{worker_idx}");
+            let proposal = build_multi_store_proposal(&tag, true);
+            let trigger = if worker_idx % 2 == 0 {
+                RefinementTrigger::AutoCompact
+            } else {
+                RefinementTrigger::AutoTurnInterval
+            };
+            let clock = FixedClock::new(1_700_000_000_000);
+            let redactor = EvalRedactor::default();
+
+            shared_barrier.wait();
+            apply_and_snapshot(&shared_roots, &proposal, trigger, &clock, &redactor)
+        }));
+    }
+
+    let mut returned_ids = BTreeSet::new();
+    for handle in handles {
+        let entry = handle.join().unwrap().unwrap();
+        assert_eq!(entry.ops.len(), 4);
+        assert!(entry.ops.iter().all(|op| op.applied));
+        assert!(returned_ids.insert(entry.id));
+    }
+    assert_eq!(returned_ids.len(), WORKERS);
+
+    let history = roots.log().load().unwrap();
+    assert_eq!(history.len(), WORKERS);
+    let logged_ids: BTreeSet<String> = history.iter().map(|item| item.id.clone()).collect();
+    assert_eq!(logged_ids, returned_ids);
+
+    // Every worker's prompt note, memory, subagent spec, and skill MUST survive without loss.
+    let notes = roots.list_entries(RefinementKind::PromptNote).unwrap();
+    let memories = roots.list_entries(RefinementKind::Memory).unwrap();
+    let specs = roots.list_subagent_specs().unwrap();
+    let skills = roots
+        .list_entries(RefinementKind::SkillDescription)
+        .unwrap();
+    assert_eq!(notes.len(), WORKERS);
+    assert_eq!(memories.len(), WORKERS);
+    assert_eq!(specs.len(), WORKERS);
+    assert_eq!(skills.len(), WORKERS);
+    for worker_idx in 0..WORKERS {
+        let tag = format!("worker-{worker_idx}");
+        assert!(notes.iter().any(|item| item.id == format!("note-{tag}")));
+        assert!(memories.iter().any(|item| item.id == format!("mem-{tag}")));
+        assert!(specs.iter().any(|item| item.name == format!("spec-{tag}")));
+        assert!(skills.iter().any(|item| item.id == format!("skill-{tag}")));
+    }
+
+    // Snapshot history across every shared backing file MUST form a strictly serial chain.
+    let final_agents = std::fs::read_to_string(dirs.prompt_notes_dir.join("AGENTS.md")).unwrap();
+    let final_learned = std::fs::read_to_string(dirs.memory_dir.join("learned.md")).unwrap();
+    let final_specs = std::fs::read_to_string(dirs.state_dir.join("subagent-specs.json")).unwrap();
+    assert_serial_file_history(
+        &history,
+        "prompt_notes:AGENTS.md",
+        Some(seed_agents),
+        Some(&final_agents),
+    );
+    assert_serial_file_history(
+        &history,
+        "memory:learned.md",
+        Some(seed_learned),
+        Some(&final_learned),
+    );
+    assert_serial_file_history(
+        &history,
+        "state:subagent-specs.json",
+        None,
+        Some(&final_specs),
+    );
+
+    // Rolling back every recorded pass in reverse chronological order MUST take the byte-exact
+    // restore path every time and return all stores to their pristine initial state.
+    let clock = FixedClock::new(1_700_000_001_000);
+    let redactor = EvalRedactor::default();
+    for pass in history.iter().rev() {
+        let rb = rollback_refinement(&roots, &pass.id, &clock, &redactor).unwrap();
+        assert!(
+            rb.summary.contains("byte-exact file restore"),
+            "expected byte-exact rollback for `{}`, got `{}`",
+            pass.id,
+            rb.summary
+        );
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(dirs.prompt_notes_dir.join("AGENTS.md")).unwrap(),
+        seed_agents
+    );
+    assert_eq!(
+        std::fs::read_to_string(dirs.memory_dir.join("learned.md")).unwrap(),
+        seed_learned
+    );
+    assert!(!dirs.state_dir.join("subagent-specs.json").exists());
+    assert_eq!(
+        roots
+            .list_entries(RefinementKind::SkillDescription)
+            .unwrap(),
+        Vec::new()
+    );
+    assert_eq!(roots.log().load().unwrap().len(), WORKERS * 2);
+}
+
+#[test]
+fn refinement_separate_store_handles_serialize_via_confined_file_lock() {
+    const HANDLES: usize = 6;
+
+    let temp = TempDir::new().unwrap();
+    let dirs = RefinementStoreDirs::under(temp.path());
+    let barrier = Arc::new(Barrier::new(HANDLES));
+    let mut threads = Vec::with_capacity(HANDLES);
+
+    for handle_idx in 0..HANDLES {
+        let cloned_dirs = dirs.clone();
+        let shared_barrier = Arc::clone(&barrier);
+        threads.push(thread::spawn(move || {
+            // Each thread opens its own independent `RefinementStoreRoots` so serialization MUST
+            // come from the confined cross-handle/cross-process OS file lock.
+            let local_roots = RefinementStoreRoots::open(&cloned_dirs).unwrap();
+            let proposal = build_multi_store_proposal(&format!("handle-{handle_idx}"), false);
+            let clock = FixedClock::new(1_700_000_000_000);
+            let redactor = EvalRedactor::default();
+
+            shared_barrier.wait();
+            apply_and_snapshot(
+                &local_roots,
+                &proposal,
+                RefinementTrigger::AutoTurnInterval,
+                &clock,
+                &redactor,
+            )
+        }));
+    }
+
+    for thread_handle in threads {
+        let entry = thread_handle.join().unwrap().unwrap();
+        assert!(entry.ops.iter().all(|op| op.applied));
+    }
+
+    let verifier_roots = RefinementStoreRoots::open(&dirs).unwrap();
+    let history = verifier_roots.log().load().unwrap();
+    assert_eq!(history.len(), HANDLES);
+    assert_eq!(
+        verifier_roots
+            .list_entries(RefinementKind::PromptNote)
+            .unwrap()
+            .len(),
+        HANDLES
+    );
+    assert_eq!(
+        verifier_roots
+            .list_entries(RefinementKind::Memory)
+            .unwrap()
+            .len(),
+        HANDLES
+    );
+    assert_eq!(verifier_roots.list_subagent_specs().unwrap().len(), HANDLES);
+
+    let final_agents = std::fs::read_to_string(dirs.prompt_notes_dir.join("AGENTS.md")).unwrap();
+    let final_learned = std::fs::read_to_string(dirs.memory_dir.join("learned.md")).unwrap();
+    let final_specs = std::fs::read_to_string(dirs.state_dir.join("subagent-specs.json")).unwrap();
+    assert_serial_file_history(
+        &history,
+        "prompt_notes:AGENTS.md",
+        None,
+        Some(&final_agents),
+    );
+    assert_serial_file_history(&history, "memory:learned.md", None, Some(&final_learned));
+    assert_serial_file_history(
+        &history,
+        "state:subagent-specs.json",
+        None,
+        Some(&final_specs),
+    );
+}
+
+#[test]
+fn refinement_concurrent_double_rollback_and_apply_vs_rollback_serialize_cleanly() {
+    const CONTENDERS: usize = 4;
+
+    // Part A: Four independent handles race to roll back the same pass simultaneously.
+    // Exactly one MUST succeed and the other three MUST fail closed with RollbackError.
+    let temp_double = TempDir::new().unwrap();
+    let dirs_double = RefinementStoreDirs::under(temp_double.path());
+    let seed_roots = RefinementStoreRoots::open(&dirs_double).unwrap();
+    let clock = FixedClock::new(1_700_000_000_000);
+    let redactor = EvalRedactor::default();
+
+    let seeded = apply_and_snapshot(
+        &seed_roots,
+        &build_multi_store_proposal("solo", false),
+        RefinementTrigger::Manual,
+        &clock,
+        &redactor,
+    )
+    .unwrap();
+
+    let rollback_barrier = Arc::new(Barrier::new(CONTENDERS));
+    let mut rollback_threads = Vec::with_capacity(CONTENDERS);
+    for _ in 0..CONTENDERS {
+        let local_dirs = dirs_double.clone();
+        let target_id = seeded.id.clone();
+        let shared_barrier = Arc::clone(&rollback_barrier);
+        rollback_threads.push(thread::spawn(move || {
+            let local_roots = RefinementStoreRoots::open(&local_dirs).unwrap();
+            let local_clock = FixedClock::new(1_700_000_000_500);
+            let local_redactor = EvalRedactor::default();
+            shared_barrier.wait();
+            rollback_refinement(&local_roots, &target_id, &local_clock, &local_redactor)
+        }));
+    }
+
+    let mut successes = 0usize;
+    let mut rejected = 0usize;
+    for handle in rollback_threads {
+        match handle.join().unwrap() {
+            Ok(_) => successes += 1,
+            Err(EvalModesError::RollbackError(_)) => rejected += 1,
+            Err(other) => panic!("unexpected concurrent rollback error: {other:?}"),
+        }
+    }
+    assert_eq!(successes, 1, "exactly one concurrent rollback must succeed");
+    assert_eq!(
+        rejected,
+        CONTENDERS - 1,
+        "remaining concurrent rollbacks must fail closed"
+    );
+    assert_eq!(seed_roots.log().load().unwrap().len(), 2);
+
+    // Part B: Concurrent rollback of `alpha` racing with apply of `beta` across all shared files.
+    let temp_race = TempDir::new().unwrap();
+    let dirs_race = RefinementStoreDirs::under(temp_race.path());
+    let race_roots = Arc::new(RefinementStoreRoots::open(&dirs_race).unwrap());
+
+    let alpha_pass = apply_and_snapshot(
+        &race_roots,
+        &build_multi_store_proposal("alpha", false),
+        RefinementTrigger::AutoCompact,
+        &clock,
+        &redactor,
+    )
+    .unwrap();
+
+    let race_barrier = Arc::new(Barrier::new(2));
+    let rb_roots = Arc::clone(&race_roots);
+    let rb_barrier = Arc::clone(&race_barrier);
+    let rb_target = alpha_pass.id.clone();
+    let rollback_thread = thread::spawn(move || {
+        let local_clock = FixedClock::new(1_700_000_001_000);
+        let local_redactor = EvalRedactor::default();
+        rb_barrier.wait();
+        rollback_refinement(&rb_roots, &rb_target, &local_clock, &local_redactor)
+    });
+
+    let apply_roots = Arc::clone(&race_roots);
+    let apply_barrier = Arc::clone(&race_barrier);
+    let apply_thread = thread::spawn(move || {
+        let local_clock = FixedClock::new(1_700_000_001_000);
+        let local_redactor = EvalRedactor::default();
+        let beta_proposal = build_multi_store_proposal("beta", false);
+        apply_barrier.wait();
+        apply_and_snapshot(
+            &apply_roots,
+            &beta_proposal,
+            RefinementTrigger::AutoTurnInterval,
+            &local_clock,
+            &local_redactor,
+        )
+    });
+
+    rollback_thread.join().unwrap().unwrap();
+    apply_thread.join().unwrap().unwrap();
+
+    // Regardless of serialization order, `alpha` MUST be reverted and `beta` MUST survive intact.
+    let notes = race_roots.list_entries(RefinementKind::PromptNote).unwrap();
+    let memories = race_roots.list_entries(RefinementKind::Memory).unwrap();
+    let specs = race_roots.list_subagent_specs().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].id, "note-beta");
+    assert_eq!(memories.len(), 1);
+    assert_eq!(memories[0].id, "mem-beta");
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].name, "spec-beta");
+
+    let history = race_roots.log().load().unwrap();
+    assert_eq!(history.len(), 3);
+    let final_agents =
+        std::fs::read_to_string(dirs_race.prompt_notes_dir.join("AGENTS.md")).unwrap();
+    let final_learned = std::fs::read_to_string(dirs_race.memory_dir.join("learned.md")).unwrap();
+    let final_specs =
+        std::fs::read_to_string(dirs_race.state_dir.join("subagent-specs.json")).unwrap();
+    assert_serial_file_history(
+        &history,
+        "prompt_notes:AGENTS.md",
+        None,
+        Some(&final_agents),
+    );
+    assert_serial_file_history(&history, "memory:learned.md", None, Some(&final_learned));
+    assert_serial_file_history(
+        &history,
+        "state:subagent-specs.json",
+        None,
+        Some(&final_specs),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refinement_lock_file_rejects_symlink_fail_closed() {
+    use oms_eval_modes::refine::REFINEMENT_LOCK_FILENAME;
+    use oms_platform_fs_safe::FsSafeError;
+
+    let temp = TempDir::new().unwrap();
+    let dirs = RefinementStoreDirs::under(temp.path());
+    let roots = RefinementStoreRoots::open(&dirs).unwrap();
+    let clock = FixedClock::new(1_700_000_000_000);
+    let redactor = EvalRedactor::default();
+
+    let outside_target = temp.path().join("outside-file.txt");
+    std::fs::write(&outside_target, "do-not-touch").unwrap();
+    let lock_path = dirs.state_dir.join(REFINEMENT_LOCK_FILENAME);
+    std::os::unix::fs::symlink(&outside_target, &lock_path).unwrap();
+
+    let load_err = roots.log().load().unwrap_err();
+    assert!(matches!(
+        load_err,
+        EvalModesError::FsSafe(FsSafeError::SymlinkBlocked { .. })
+    ));
+
+    let apply_err = apply_and_snapshot(
+        &roots,
+        &build_multi_store_proposal("blocked", false),
+        RefinementTrigger::Manual,
+        &clock,
+        &redactor,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        apply_err,
+        EvalModesError::FsSafe(FsSafeError::SymlinkBlocked { .. })
+    ));
+
+    let rollback_err =
+        rollback_refinement(&roots, "refine_missing", &clock, &redactor).unwrap_err();
+    assert!(matches!(
+        rollback_err,
+        EvalModesError::FsSafe(FsSafeError::SymlinkBlocked { .. })
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&outside_target).unwrap(),
+        "do-not-touch"
+    );
 }

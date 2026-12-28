@@ -1,12 +1,15 @@
 //! Append-only audit log manager ([`RefinementLog`]) for `refinements.jsonl` backed by
 //! [`oms_platform_fs_safe::ConfinedRoot`] (`CS-49`, `CS-37`).
 
+use std::collections::BTreeSet;
+
 use oms_platform_fs_safe::ConfinedRoot;
+use serde::Deserialize;
 
 use crate::{
     error::EvalModesError,
     refine::{
-        store::read_utf8_optional,
+        store::{RefinementStoreRoots, read_utf8_optional},
         types::{MAX_LOG_BYTES, MAX_LOG_ENTRIES, RefinementLogEntry},
     },
     text::compact_single_line,
@@ -15,10 +18,19 @@ use crate::{
 /// Filename of the append-only refinement audit log inside `state_dir`.
 pub const REFINEMENT_LOG_FILENAME: &str = "refinements.jsonl";
 
-/// Append-only audit log manager for `refinements.jsonl` backed by [`ConfinedRoot`].
+#[derive(Deserialize)]
+struct LogEntryIdOnly {
+    id: String,
+}
+
+/// Append-only audit log manager for `refinements.jsonl` backed by [`RefinementStoreRoots`].
+///
+/// All reads and appends synchronize through the store's per-store in-process and cross-process
+/// advisory lock so concurrent refinement passes and rollbacks never lose lines or observe torn
+/// multi-file transactions.
 #[derive(Debug, Clone, Copy)]
 pub struct RefinementLog<'root> {
-    pub(super) state_root: &'root ConfinedRoot,
+    pub(super) roots: &'root RefinementStoreRoots,
 }
 
 impl RefinementLog<'_> {
@@ -27,73 +39,15 @@ impl RefinementLog<'_> {
     /// Returns an empty list if `refinements.jsonl` does not exist yet. Rejects oversized logs
     /// exceeding [`MAX_LOG_BYTES`] (`CS-37`).
     pub fn load(&self) -> Result<Vec<RefinementLogEntry>, EvalModesError> {
-        let Some(text) =
-            read_utf8_optional(self.state_root, REFINEMENT_LOG_FILENAME, MAX_LOG_BYTES)?
-        else {
-            return Ok(Vec::new());
-        };
-        let mut entries = Vec::new();
-        for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if entries.len() >= MAX_LOG_ENTRIES {
-                return Err(EvalModesError::CapacityExceeded(format!(
-                    "`{REFINEMENT_LOG_FILENAME}` exceeds max {MAX_LOG_ENTRIES} entries"
-                )));
-            }
-            let entry: RefinementLogEntry = serde_json::from_str(trimmed).map_err(|err| {
-                EvalModesError::Serialization(format!(
-                    "`{REFINEMENT_LOG_FILENAME}` line {} is malformed: {err}",
-                    idx.saturating_add(1)
-                ))
-            })?;
-            entries.push(entry);
-        }
-        Ok(entries)
+        let guard = self.roots.lock_shared()?;
+        guard.load_log()
     }
 
-    /// Atomically append `entry` to `refinements.jsonl` using `ConfinedRoot::write_file_atomic`
-    /// (`sync_all` + atomic rename, `CS-49`).
+    /// Atomically append `entry` to `refinements.jsonl` under the store's exclusive transaction
+    /// lock using `ConfinedRoot::write_file_atomic` (`sync_all` + atomic rename, `CS-49`).
     pub fn append(&self, entry: &RefinementLogEntry) -> Result<(), EvalModesError> {
-        let existing = read_utf8_optional(self.state_root, REFINEMENT_LOG_FILENAME, MAX_LOG_BYTES)?
-            .unwrap_or_default();
-        let existing_lines = existing
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count();
-        if existing_lines >= MAX_LOG_ENTRIES {
-            return Err(EvalModesError::CapacityExceeded(format!(
-                "`{REFINEMENT_LOG_FILENAME}` reached max {MAX_LOG_ENTRIES} entries"
-            )));
-        }
-        let encoded = serde_json::to_string(entry)
-            .map_err(|err| EvalModesError::Serialization(err.to_string()))?;
-
-        let mut next = String::with_capacity(
-            existing
-                .len()
-                .saturating_add(encoded.len())
-                .saturating_add(2),
-        );
-        next.push_str(&existing);
-        if !next.is_empty() && !next.ends_with('\n') {
-            next.push('\n');
-        }
-        next.push_str(&encoded);
-        next.push('\n');
-
-        if next.len() > MAX_LOG_BYTES {
-            return Err(EvalModesError::CapacityExceeded(format!(
-                "`{REFINEMENT_LOG_FILENAME}` ({} bytes) would exceed max {MAX_LOG_BYTES} bytes",
-                next.len()
-            )));
-        }
-
-        self.state_root
-            .write_file_atomic(REFINEMENT_LOG_FILENAME, next.as_bytes(), true, true)?;
-        Ok(())
+        let txn = self.roots.lock_exclusive()?;
+        txn.append_log(entry)
     }
 
     /// Look up a single refinement pass by its `id`.
@@ -169,4 +123,102 @@ impl RefinementLog<'_> {
         }
         true
     }
+}
+
+pub(super) fn load_log_unlocked(
+    state_root: &ConfinedRoot,
+) -> Result<Vec<RefinementLogEntry>, EvalModesError> {
+    let Some(text) = read_utf8_optional(state_root, REFINEMENT_LOG_FILENAME, MAX_LOG_BYTES)? else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if entries.len() >= MAX_LOG_ENTRIES {
+            return Err(EvalModesError::CapacityExceeded(format!(
+                "`{REFINEMENT_LOG_FILENAME}` exceeds max {MAX_LOG_ENTRIES} entries"
+            )));
+        }
+        let entry: RefinementLogEntry = serde_json::from_str(trimmed).map_err(|err| {
+            EvalModesError::Serialization(format!(
+                "`{REFINEMENT_LOG_FILENAME}` line {} is malformed: {err}",
+                idx.saturating_add(1)
+            ))
+        })?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+pub(super) fn existing_log_ids_unlocked(
+    state_root: &ConfinedRoot,
+) -> Result<BTreeSet<String>, EvalModesError> {
+    let Some(text) = read_utf8_optional(state_root, REFINEMENT_LOG_FILENAME, MAX_LOG_BYTES)? else {
+        return Ok(BTreeSet::new());
+    };
+    let mut ids = BTreeSet::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if ids.len() >= MAX_LOG_ENTRIES {
+            return Err(EvalModesError::CapacityExceeded(format!(
+                "`{REFINEMENT_LOG_FILENAME}` exceeds max {MAX_LOG_ENTRIES} entries"
+            )));
+        }
+        let parsed: LogEntryIdOnly = serde_json::from_str(trimmed).map_err(|err| {
+            EvalModesError::Serialization(format!(
+                "`{REFINEMENT_LOG_FILENAME}` line {} is malformed: {err}",
+                idx.saturating_add(1)
+            ))
+        })?;
+        ids.insert(parsed.id);
+    }
+    Ok(ids)
+}
+
+pub(super) fn append_log_unlocked(
+    state_root: &ConfinedRoot,
+    entry: &RefinementLogEntry,
+) -> Result<(), EvalModesError> {
+    let existing =
+        read_utf8_optional(state_root, REFINEMENT_LOG_FILENAME, MAX_LOG_BYTES)?.unwrap_or_default();
+    let existing_lines = existing
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    if existing_lines >= MAX_LOG_ENTRIES {
+        return Err(EvalModesError::CapacityExceeded(format!(
+            "`{REFINEMENT_LOG_FILENAME}` reached max {MAX_LOG_ENTRIES} entries"
+        )));
+    }
+    let encoded = serde_json::to_string(entry)
+        .map_err(|err| EvalModesError::Serialization(err.to_string()))?;
+
+    let mut next = String::with_capacity(
+        existing
+            .len()
+            .saturating_add(encoded.len())
+            .saturating_add(2),
+    );
+    next.push_str(&existing);
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&encoded);
+    next.push('\n');
+
+    if next.len() > MAX_LOG_BYTES {
+        return Err(EvalModesError::CapacityExceeded(format!(
+            "`{REFINEMENT_LOG_FILENAME}` ({} bytes) would exceed max {MAX_LOG_BYTES} bytes",
+            next.len()
+        )));
+    }
+
+    state_root.write_file_atomic(REFINEMENT_LOG_FILENAME, next.as_bytes(), true, true)?;
+    Ok(())
 }

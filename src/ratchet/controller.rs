@@ -237,7 +237,10 @@ impl RatchetController {
     }
 
     /// Validate and apply plan updates (goal, reps, stop policy, command, price overrides).
+    ///
+    /// Redacts `command` through the controller's configured [`EvalRedactor`] (`CS-55`).
     pub fn apply_plan(
+        &self,
         state: &mut RatchetState,
         options: PlanOptions,
     ) -> Result<(), EvalModesError> {
@@ -298,7 +301,7 @@ impl RatchetController {
                     "command must not be empty".to_owned(),
                 ));
             }
-            state.command = Some(EvalRedactor::default().redact_text(&command));
+            state.command = Some(self.redactor.redact_text(&command));
         }
 
         for (model, price) in options.prices {
@@ -492,9 +495,11 @@ impl RatchetController {
         })?;
 
         let flow_dir = format!(".oms/ratchet/{}", state.flow);
-        let command = command_template
-            .replace("{variant}", variant)
-            .replace("{flow_dir}", &flow_dir);
+        let command = self.redactor.redact_text(
+            &command_template
+                .replace("{variant}", variant)
+                .replace("{flow_dir}", &flow_dir),
+        );
 
         Ok(PreflightCheck {
             variant: variant.to_owned(),

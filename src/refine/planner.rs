@@ -10,7 +10,7 @@ use crate::{
     redaction::EvalRedactor,
     refine::{
         formats::validate_prompt_note_fields,
-        store::RefinementStoreRoots,
+        store::{RefinementStoreReadGuard, RefinementStoreRoots},
         types::{
             MAX_CONTENT_BYTES, MAX_CONVERSATION_TAIL_CHARS, MAX_OPS_PER_PROPOSAL, MAX_TITLE_BYTES,
             REFINEMENT_KINDS, RefinementAction, RefinementEntrySnapshot, RefinementKind,
@@ -110,9 +110,59 @@ impl RefinementPlanner {
         &self,
         roots: &RefinementStoreRoots,
     ) -> Result<String, EvalModesError> {
+        let guard = roots.lock_shared()?;
+        self.build_state_overview_locked(&guard)
+    }
+
+    /// Plan an immutable, validated [`RefinementProposal`] via the configured [`RefinerModelPort`].
+    ///
+    /// Performs zero disk writes.
+    pub async fn plan(
+        &self,
+        roots: &RefinementStoreRoots,
+        conversation_text: &str,
+        instructions: Option<&str>,
+    ) -> Result<RefinementProposal, EvalModesError> {
+        let port = self.model_port.as_ref().ok_or_else(|| {
+            EvalModesError::InvalidState(
+                "RefinementPlanner has no RefinerModelPort configured".to_owned(),
+            )
+        })?;
+        // Capture history and state overview under one consistent shared snapshot lock, releasing
+        // the lock before awaiting the async model call.
+        let (history, state_overview) = {
+            let guard = roots.lock_shared()?;
+            let history = guard.load_log()?;
+            let state_overview = self.build_state_overview_locked(&guard)?;
+            (history, state_overview)
+        };
+        let request = RefinementPlanRequest {
+            state_overview,
+            history_text: format_history_for_prompt(&history, &self.redactor),
+            conversation_text: tail_chars(
+                &self.redactor.redact_text(conversation_text),
+                MAX_CONVERSATION_TAIL_CHARS,
+            )
+            .to_owned(),
+            instructions: instructions.map(|text| self.redactor.redact_text(text)),
+        };
+
+        let raw_reply = port.generate_proposal_json(&request).await?;
+        parse_refinement_proposal(&raw_reply)
+    }
+
+    /// Parse and validate a raw refiner reply into an immutable [`RefinementProposal`].
+    pub fn parse_proposal(&self, raw_text: &str) -> Result<RefinementProposal, EvalModesError> {
+        parse_refinement_proposal(raw_text)
+    }
+
+    fn build_state_overview_locked(
+        &self,
+        guard: &RefinementStoreReadGuard<'_>,
+    ) -> Result<String, EvalModesError> {
         let mut lines = Vec::new();
         for kind in REFINEMENT_KINDS {
-            let entries = roots.list_entries(kind)?;
+            let entries = guard.list_entries(kind)?;
             lines.push(format!("{}: {}", kind.as_str(), entries.len()));
             for entry in entries.iter().take(40) {
                 let title_part = entry.title.as_deref().map_or_default(|val| {
@@ -133,41 +183,6 @@ impl RefinementPlanner {
             }
         }
         Ok(lines.join("\n"))
-    }
-
-    /// Plan an immutable, validated [`RefinementProposal`] via the configured [`RefinerModelPort`].
-    ///
-    /// Performs zero disk writes.
-    pub async fn plan(
-        &self,
-        roots: &RefinementStoreRoots,
-        conversation_text: &str,
-        instructions: Option<&str>,
-    ) -> Result<RefinementProposal, EvalModesError> {
-        let port = self.model_port.as_ref().ok_or_else(|| {
-            EvalModesError::InvalidState(
-                "RefinementPlanner has no RefinerModelPort configured".to_owned(),
-            )
-        })?;
-        let history = roots.log().load()?;
-        let request = RefinementPlanRequest {
-            state_overview: self.build_state_overview(roots)?,
-            history_text: format_history_for_prompt(&history, &self.redactor),
-            conversation_text: tail_chars(
-                &self.redactor.redact_text(conversation_text),
-                MAX_CONVERSATION_TAIL_CHARS,
-            )
-            .to_owned(),
-            instructions: instructions.map(|text| self.redactor.redact_text(text)),
-        };
-
-        let raw_reply = port.generate_proposal_json(&request).await?;
-        parse_refinement_proposal(&raw_reply)
-    }
-
-    /// Parse and validate a raw refiner reply into an immutable [`RefinementProposal`].
-    pub fn parse_proposal(&self, raw_text: &str) -> Result<RefinementProposal, EvalModesError> {
-        parse_refinement_proposal(raw_text)
     }
 }
 

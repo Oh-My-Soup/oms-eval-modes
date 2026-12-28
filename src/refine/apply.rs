@@ -14,7 +14,7 @@ use crate::{
     redaction::EvalRedactor,
     refine::{
         planner::{validate_proposal_structure, validate_refinement_op},
-        store::RefinementStoreRoots,
+        store::{RefinementStoreRoots, RefinementStoreTxn},
         types::{
             AppliedRefinementOp, RefinementAction, RefinementEntrySnapshot, RefinementFileSnapshot,
             RefinementLogEntry, RefinementOp, RefinementProposal, RefinementTrigger,
@@ -30,6 +30,9 @@ static PASS_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 /// capture pristine pre-pass file snapshots, apply every valid op beneath confined roots, and
 /// append the audit record atomically to `refinements.jsonl`.
 ///
+/// The entire read-apply-snapshot-log sequence executes under the store's exclusive per-store and
+/// cross-process advisory lock so concurrent passes produce a strictly serial snapshot history.
+///
 /// Fails closed with [`EvalModesError::BasePromptImmutable`] (performing zero disk writes) if ANY
 /// op in `proposal` attempts to modify or delete the base system prompt.
 pub fn apply_and_snapshot(
@@ -39,10 +42,17 @@ pub fn apply_and_snapshot(
     clock: &dyn Clock,
     redactor: &EvalRedactor,
 ) -> Result<RefinementLogEntry, EvalModesError> {
-    apply_and_snapshot_internal(roots, proposal, trigger, None, clock, redactor)
+    // Revalidate proposal structure and base-system-prompt immutability BEFORE acquiring any lock
+    // or touching disk.
+    validate_proposal_structure(proposal)?;
+    let txn = roots.lock_exclusive()?;
+    apply_and_snapshot_locked(&txn, proposal, trigger, None, clock, redactor)
 }
 
 /// Atomically reverse the refinement pass recorded under `target_id` in `refinements.jsonl`.
+///
+/// Executes the entire history lookup, double-rollback check, file restoration or entry-wise
+/// inverse application, and audit-log append under a single exclusive store transaction lock.
 ///
 /// - **Byte-exact fast path**: when every logical file touched by `target_id` still matches its
 ///   recorded `after` content and SHA-256 digest, restores exact `before` bytes atomically (or
@@ -57,7 +67,8 @@ pub fn rollback_refinement(
     clock: &dyn Clock,
     redactor: &EvalRedactor,
 ) -> Result<RefinementLogEntry, EvalModesError> {
-    let history = roots.log().load()?;
+    let txn = roots.lock_exclusive()?;
+    let history = txn.load_log()?;
     let target = history
         .iter()
         .find(|entry| entry.id == target_id)
@@ -77,7 +88,7 @@ pub fn rollback_refinement(
 
     let mut byte_exact = !target.files.is_empty();
     for (file_key, snapshot) in &target.files {
-        let current = roots.read_logical_file(file_key)?;
+        let current = txn.read_logical_file(file_key)?;
         let digest_matches = match (&current, &snapshot.after_digest) {
             (Some(text), Some(expected)) => ContentDigest::sha256_of(text.as_bytes()) == *expected,
             (None | Some(_), None) => true,
@@ -93,11 +104,9 @@ pub fn rollback_refinement(
         let mut rollback_files = BTreeMap::new();
         let mut written: Vec<(&str, Option<&str>)> = Vec::new();
         for (file_key, snapshot) in &target.files {
-            if let Err(err) = roots.write_logical_file(file_key, snapshot.before.as_deref()) {
+            if let Err(err) = txn.write_logical_file(file_key, snapshot.before.as_deref()) {
                 // Undo any files already restored in this pass before propagating the error.
-                for (prev_key, orig_after) in written.into_iter().rev() {
-                    if let Err(_undo_err) = roots.write_logical_file(prev_key, orig_after) {}
-                }
+                restore_written_files(&txn, &written);
                 return Err(err);
             }
             written.push((file_key.as_str(), snapshot.after.as_deref()));
@@ -120,9 +129,11 @@ pub fn rollback_refinement(
             .map(reverse_applied_op)
             .collect();
 
+        let existing_ids: BTreeSet<String> = history.into_iter().map(|item| item.id).collect();
+        let now = clock.now_unix_ms();
         let entry = RefinementLogEntry {
-            id: next_pass_id(clock.now_unix_ms()),
-            timestamp_unix_ms: clock.now_unix_ms(),
+            id: next_unique_pass_id(&existing_ids, now),
+            timestamp_unix_ms: now,
             trigger: RefinementTrigger::Rollback,
             summary: format!("Rollback refinement {target_id} (byte-exact file restore)"),
             evidence: format!(
@@ -134,7 +145,10 @@ pub fn rollback_refinement(
             files: rollback_files,
             rollback_of: Some(target_id.to_owned()),
         };
-        roots.log().append(&entry)?;
+        if let Err(err) = txn.append_log(&entry) {
+            restore_written_files(&txn, &written);
+            return Err(err);
+        }
         return Ok(entry);
     }
 
@@ -179,8 +193,8 @@ pub fn rollback_refinement(
         ops: inverse_ops,
     };
 
-    apply_and_snapshot_internal(
-        roots,
+    apply_and_snapshot_locked(
+        &txn,
         &rollback_proposal,
         RefinementTrigger::Rollback,
         Some(target_id.to_owned()),
@@ -189,8 +203,8 @@ pub fn rollback_refinement(
     )
 }
 
-fn apply_and_snapshot_internal(
-    roots: &RefinementStoreRoots,
+fn apply_and_snapshot_locked(
+    txn: &RefinementStoreTxn<'_>,
     proposal: &RefinementProposal,
     trigger: RefinementTrigger,
     rollback_of: Option<String>,
@@ -228,11 +242,11 @@ fn apply_and_snapshot_internal(
             }
         };
 
-        let before = roots.read_entry(op.kind, &normalized_id)?;
+        let before = txn.read_entry(op.kind, &normalized_id)?;
         if let Err(err) = validate_refinement_op(op, &normalized_id, before.as_ref()) {
             // Base system prompt immutability is a hard security violation: abort whole pass.
             if matches!(err, EvalModesError::BasePromptImmutable(_)) {
-                restore_captured_files(roots, &before_files);
+                restore_captured_files(txn, &before_files);
                 return Err(err);
             }
             applied_ops.push(AppliedRefinementOp {
@@ -250,13 +264,13 @@ fn apply_and_snapshot_internal(
 
         let file_key = RefinementStoreRoots::logical_file_key(op.kind, &normalized_id)?;
         if !before_files.contains_key(&file_key) {
-            before_files.insert(file_key.clone(), roots.read_logical_file(&file_key)?);
+            before_files.insert(file_key.clone(), txn.read_logical_file(&file_key)?);
         }
         touched_keys.insert(file_key);
 
         let clean_reason = op.reason.as_deref().map(|val| redactor.redact_text(val));
         match op.action {
-            RefinementAction::Remove => match roots.remove_entry(op.kind, &normalized_id) {
+            RefinementAction::Remove => match txn.remove_entry(op.kind, &normalized_id) {
                 Ok(()) => {
                     applied_ops.push(AppliedRefinementOp {
                         action: op.action,
@@ -270,7 +284,7 @@ fn apply_and_snapshot_internal(
                     });
                 }
                 Err(err) => {
-                    restore_captured_files(roots, &before_files);
+                    restore_captured_files(txn, &before_files);
                     return Err(err);
                 }
             },
@@ -294,8 +308,8 @@ fn apply_and_snapshot_internal(
                         .map(|val| redactor.redact_and_sanitize_text(val))
                         .or_else(|| before.as_ref().and_then(|prev| prev.model.clone())),
                 };
-                if let Err(err) = roots.write_entry(op.kind, &after) {
-                    restore_captured_files(roots, &before_files);
+                if let Err(err) = txn.write_entry(op.kind, &after) {
+                    restore_captured_files(txn, &before_files);
                     return Err(err);
                 }
                 applied_ops.push(AppliedRefinementOp {
@@ -315,7 +329,7 @@ fn apply_and_snapshot_internal(
     let mut files = BTreeMap::new();
     for key in touched_keys {
         let before_text = before_files.get(&key).cloned().flatten();
-        let after_text = roots.read_logical_file(&key)?;
+        let after_text = txn.read_logical_file(&key)?;
         let before_digest = before_text
             .as_deref()
             .map(|text| ContentDigest::sha256_of(text.as_bytes()));
@@ -333,9 +347,16 @@ fn apply_and_snapshot_internal(
         );
     }
 
+    let existing_ids = match txn.existing_log_ids() {
+        Ok(ids) => ids,
+        Err(err) => {
+            restore_captured_files(txn, &before_files);
+            return Err(err);
+        }
+    };
     let now = clock.now_unix_ms();
     let entry = RefinementLogEntry {
-        id: next_pass_id(now),
+        id: next_unique_pass_id(&existing_ids, now),
         timestamp_unix_ms: now,
         trigger,
         summary: redactor.redact_and_sanitize_text(&proposal.summary),
@@ -349,8 +370,8 @@ fn apply_and_snapshot_internal(
         rollback_of,
     };
 
-    if let Err(err) = roots.log().append(&entry) {
-        restore_captured_files(roots, &before_files);
+    if let Err(err) = txn.append_log(&entry) {
+        restore_captured_files(txn, &before_files);
         return Err(err);
     }
 
@@ -358,11 +379,17 @@ fn apply_and_snapshot_internal(
 }
 
 fn restore_captured_files(
-    roots: &RefinementStoreRoots,
+    txn: &RefinementStoreTxn<'_>,
     before_files: &BTreeMap<String, Option<String>>,
 ) {
     for (key, prior) in before_files {
-        if let Err(_err) = roots.write_logical_file(key, prior.as_deref()) {}
+        if let Err(_err) = txn.write_logical_file(key, prior.as_deref()) {}
+    }
+}
+
+fn restore_written_files(txn: &RefinementStoreTxn<'_>, written: &[(&str, Option<&str>)]) {
+    for &(prev_key, orig_after) in written.iter().rev() {
+        if let Err(_undo_err) = txn.write_logical_file(prev_key, orig_after) {}
     }
 }
 
@@ -400,6 +427,15 @@ fn reverse_applied_op(op: &AppliedRefinementOp) -> AppliedRefinementOp {
         reason: None,
         before: op.after.clone(),
         after: None,
+    }
+}
+
+fn next_unique_pass_id(existing_ids: &BTreeSet<String>, timestamp_unix_ms: u64) -> String {
+    loop {
+        let candidate = next_pass_id(timestamp_unix_ms);
+        if !existing_ids.contains(&candidate) {
+            return candidate;
+        }
     }
 }
 

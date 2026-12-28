@@ -1,7 +1,16 @@
 //! Confined backing stores ([`RefinementStoreRoots`]) built strictly over
-//! [`oms_platform_fs_safe::ConfinedRoot`] (`CS-19`, `CS-49`).
+//! [`oms_platform_fs_safe::ConfinedRoot`] (`CS-19`, `CS-49`) with per-store in-process and
+//! cross-process advisory file locking (`CS-37`).
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs::{File, TryLockError},
+    io,
+    path::{Path, PathBuf},
+    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
+    thread,
+    time::{Duration, Instant},
+};
 
 use oms_contracts::RelativeResourcePath;
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError};
@@ -15,10 +24,11 @@ use crate::{
             parse_skill_file, render_memory_line, render_skill_file, render_specs_file,
             spec_to_entry, validate_prompt_note_fields, with_notes_block,
         },
-        log::RefinementLog,
+        log::{RefinementLog, append_log_unlocked, existing_log_ids_unlocked, load_log_unlocked},
         types::{
             MAX_CONTENT_BYTES, MAX_ENTRY_ID_LEN, MAX_MEMORY_LESSONS, MAX_PROMPT_NOTES,
-            MAX_SUBAGENT_SPECS, RefinementEntrySnapshot, RefinementKind, SubagentSpec,
+            MAX_SUBAGENT_SPECS, RefinementEntrySnapshot, RefinementKind, RefinementLogEntry,
+            SubagentSpec,
         },
     },
     text::slugify_ascii,
@@ -26,6 +36,10 @@ use crate::{
 
 /// Filename of the reusable subagent specifications store inside `state_dir`.
 pub const SUBAGENT_SPECS_FILENAME: &str = "subagent-specs.json";
+
+/// Filename of the advisory lock file inside `state_dir` serializing refinement transactions
+/// across handles and processes (`CS-37`, `CS-49`).
+pub const REFINEMENT_LOCK_FILENAME: &str = ".refinement.lock";
 
 /// Filename of project supplemental instructions inside `prompt_notes_dir`.
 pub const PROMPT_NOTES_FILENAME: &str = "AGENTS.md";
@@ -38,6 +52,17 @@ pub const MANAGED_SKILL_FILENAME: &str = "SKILL.md";
 
 const MAX_STORE_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MANAGED_SKILLS_LIST: usize = 512;
+
+/// Maximum duration to wait for the refinement store OS lock before failing closed (`CS-37`).
+const REFINEMENT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Initial polling interval while waiting on a contended cross-handle or cross-process lock.
+const REFINEMENT_LOCK_INITIAL_POLL: Duration = Duration::from_millis(1);
+
+/// Maximum polling interval while waiting on a contended cross-handle or cross-process lock.
+const REFINEMENT_LOCK_MAX_POLL: Duration = Duration::from_millis(10);
+
+const LOCK_POISON_LABEL: &str = "refinement store transaction lock";
 
 /// Filesystem directory locations backing the four continual-harness stores.
 #[derive(Debug, Clone)]
@@ -99,13 +124,131 @@ impl LogicalStore {
 /// Open [`ConfinedRoot`] handles for all four continual-harness stores.
 ///
 /// Every file read, write, deletion, and rollback operates strictly beneath these open directory
-/// handles (never dereferencing symlinks or touching ambient host paths).
+/// handles (never dereferencing symlinks or touching ambient host paths) and serializes through
+/// an in-process per-store lock plus a confined OS advisory file lock on `.refinement.lock`.
 #[derive(Debug)]
 pub struct RefinementStoreRoots {
     state: ConfinedRoot,
     prompt_notes: ConfinedRoot,
     memory: ConfinedRoot,
     managed_skills: ConfinedRoot,
+    txn_lock: RwLock<()>,
+}
+
+/// RAII read guard holding the in-process shared lock and confined OS shared lock on
+/// `.refinement.lock`, ensuring consistent point-in-time reads across all four stores and
+/// `refinements.jsonl`.
+pub(super) struct RefinementStoreReadGuard<'root> {
+    roots: &'root RefinementStoreRoots,
+    lock_file: Option<File>,
+    _in_process: RwLockReadGuard<'root, ()>,
+}
+
+impl Drop for RefinementStoreReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.lock_file.take() {
+            // Release OS lock and close descriptor before dropping the in-process guard.
+            drop(file.unlock());
+            drop(file);
+        }
+    }
+}
+
+impl RefinementStoreReadGuard<'_> {
+    pub(super) fn list_entries(
+        &self,
+        kind: RefinementKind,
+    ) -> Result<Vec<RefinementEntrySnapshot>, EvalModesError> {
+        self.roots.list_entries_unlocked(kind)
+    }
+
+    pub(super) fn read_entry(
+        &self,
+        kind: RefinementKind,
+        id: &str,
+    ) -> Result<Option<RefinementEntrySnapshot>, EvalModesError> {
+        self.roots.read_entry_unlocked(kind, id)
+    }
+
+    pub(super) fn list_subagent_specs(&self) -> Result<Vec<SubagentSpec>, EvalModesError> {
+        self.roots.list_subagent_specs_unlocked()
+    }
+
+    pub(super) fn load_log(&self) -> Result<Vec<RefinementLogEntry>, EvalModesError> {
+        load_log_unlocked(&self.roots.state)
+    }
+}
+
+/// RAII exclusive transaction guard holding both the in-process per-store write lock and the
+/// confined OS exclusive lock on `.refinement.lock`.
+///
+/// Every store mutation and `refinements.jsonl` append requires `&RefinementStoreTxn<'_>` so
+/// apply/snapshot/log and rollback transactions form a strictly serial history across threads,
+/// independent handles, and processes.
+pub(super) struct RefinementStoreTxn<'root> {
+    roots: &'root RefinementStoreRoots,
+    lock_file: Option<File>,
+    _in_process: RwLockWriteGuard<'root, ()>,
+}
+
+impl Drop for RefinementStoreTxn<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.lock_file.take() {
+            // Release OS lock and close descriptor before dropping the in-process guard.
+            drop(file.unlock());
+            drop(file);
+        }
+    }
+}
+
+impl RefinementStoreTxn<'_> {
+    pub(super) fn read_entry(
+        &self,
+        kind: RefinementKind,
+        id: &str,
+    ) -> Result<Option<RefinementEntrySnapshot>, EvalModesError> {
+        self.roots.read_entry_unlocked(kind, id)
+    }
+
+    pub(super) fn read_logical_file(&self, key: &str) -> Result<Option<String>, EvalModesError> {
+        self.roots.read_logical_file_unlocked(key)
+    }
+
+    pub(super) fn write_logical_file(
+        &self,
+        key: &str,
+        content: Option<&str>,
+    ) -> Result<(), EvalModesError> {
+        self.roots.write_logical_file_unlocked(key, content)
+    }
+
+    pub(super) fn write_entry(
+        &self,
+        kind: RefinementKind,
+        entry: &RefinementEntrySnapshot,
+    ) -> Result<(), EvalModesError> {
+        self.roots.write_entry_unlocked(kind, entry)
+    }
+
+    pub(super) fn remove_entry(
+        &self,
+        kind: RefinementKind,
+        id: &str,
+    ) -> Result<(), EvalModesError> {
+        self.roots.remove_entry_unlocked(kind, id)
+    }
+
+    pub(super) fn load_log(&self) -> Result<Vec<RefinementLogEntry>, EvalModesError> {
+        load_log_unlocked(&self.roots.state)
+    }
+
+    pub(super) fn existing_log_ids(&self) -> Result<BTreeSet<String>, EvalModesError> {
+        existing_log_ids_unlocked(&self.roots.state)
+    }
+
+    pub(super) fn append_log(&self, entry: &RefinementLogEntry) -> Result<(), EvalModesError> {
+        append_log_unlocked(&self.roots.state, entry)
+    }
 }
 
 impl RefinementStoreRoots {
@@ -126,14 +269,13 @@ impl RefinementStoreRoots {
             prompt_notes: ConfinedRoot::open(&dirs.prompt_notes_dir)?,
             memory: ConfinedRoot::open(&dirs.memory_dir)?,
             managed_skills: ConfinedRoot::open(&dirs.managed_skills_dir)?,
+            txn_lock: RwLock::new(()),
         })
     }
 
     /// Borrow a [`RefinementLog`] handle operating on `refinements.jsonl` inside `state_root`.
     pub const fn log(&self) -> RefinementLog<'_> {
-        RefinementLog {
-            state_root: &self.state,
-        }
+        RefinementLog { roots: self }
     }
 
     /// List all entries stored for `kind`, sorted by identifier.
@@ -141,16 +283,8 @@ impl RefinementStoreRoots {
         &self,
         kind: RefinementKind,
     ) -> Result<Vec<RefinementEntrySnapshot>, EvalModesError> {
-        match kind {
-            RefinementKind::PromptNote => self.list_prompt_notes(),
-            RefinementKind::Memory => self.list_memory_entries(),
-            RefinementKind::SkillDescription => self.list_skill_entries(),
-            RefinementKind::SubagentSpec => Ok(self
-                .list_subagent_specs()?
-                .into_iter()
-                .map(spec_to_entry)
-                .collect()),
-        }
+        let guard = self.lock_shared()?;
+        guard.list_entries(kind)
     }
 
     /// Read one entry by normalized `id` from `kind`, or `None` if absent.
@@ -159,33 +293,14 @@ impl RefinementStoreRoots {
         kind: RefinementKind,
         id: &str,
     ) -> Result<Option<RefinementEntrySnapshot>, EvalModesError> {
-        match kind {
-            RefinementKind::PromptNote => Ok(self
-                .list_prompt_notes()?
-                .into_iter()
-                .find(|entry| entry.id == id)),
-            RefinementKind::Memory => Ok(self
-                .list_memory_entries()?
-                .into_iter()
-                .find(|entry| entry.id == id)),
-            RefinementKind::SkillDescription => {
-                let rel = skill_rel_path(id)?;
-                match read_utf8_optional(&self.managed_skills, &rel, MAX_STORE_FILE_BYTES)? {
-                    Some(text) => Ok(Some(parse_skill_file(&text, id))),
-                    None => Ok(None),
-                }
-            }
-            RefinementKind::SubagentSpec => {
-                let file = self.read_specs_file()?;
-                Ok(file.specs.get(id).cloned().map(spec_to_entry))
-            }
-        }
+        let guard = self.lock_shared()?;
+        guard.read_entry(kind, id)
     }
 
     /// List stored reusable [`SubagentSpec`] templates sorted by name.
     pub fn list_subagent_specs(&self) -> Result<Vec<SubagentSpec>, EvalModesError> {
-        let file = self.read_specs_file()?;
-        Ok(file.specs.into_values().collect())
+        let guard = self.lock_shared()?;
+        guard.list_subagent_specs()
     }
 
     /// Normalize and validate an identifier for `kind`.
@@ -233,12 +348,89 @@ impl RefinementStoreRoots {
         Ok(format!("{}:{rel}", store.prefix()))
     }
 
-    pub(crate) fn read_logical_file(&self, key: &str) -> Result<Option<String>, EvalModesError> {
+    pub(super) fn lock_shared(&self) -> Result<RefinementStoreReadGuard<'_>, EvalModesError> {
+        let in_process = self
+            .txn_lock
+            .read()
+            .map_err(|_| EvalModesError::LockPoisoned(LOCK_POISON_LABEL))?;
+        let lock_file = open_confined_lock_file(&self.state)?;
+        try_lock_with_deadline(&lock_file, false, REFINEMENT_LOCK_TIMEOUT)?;
+        Ok(RefinementStoreReadGuard {
+            roots: self,
+            lock_file: Some(lock_file),
+            _in_process: in_process,
+        })
+    }
+
+    pub(super) fn lock_exclusive(&self) -> Result<RefinementStoreTxn<'_>, EvalModesError> {
+        let in_process = self
+            .txn_lock
+            .write()
+            .map_err(|_| EvalModesError::LockPoisoned(LOCK_POISON_LABEL))?;
+        let lock_file = open_confined_lock_file(&self.state)?;
+        try_lock_with_deadline(&lock_file, true, REFINEMENT_LOCK_TIMEOUT)?;
+        Ok(RefinementStoreTxn {
+            roots: self,
+            lock_file: Some(lock_file),
+            _in_process: in_process,
+        })
+    }
+
+    fn list_entries_unlocked(
+        &self,
+        kind: RefinementKind,
+    ) -> Result<Vec<RefinementEntrySnapshot>, EvalModesError> {
+        match kind {
+            RefinementKind::PromptNote => self.list_prompt_notes(),
+            RefinementKind::Memory => self.list_memory_entries(),
+            RefinementKind::SkillDescription => self.list_skill_entries(),
+            RefinementKind::SubagentSpec => Ok(self
+                .list_subagent_specs_unlocked()?
+                .into_iter()
+                .map(spec_to_entry)
+                .collect()),
+        }
+    }
+
+    fn read_entry_unlocked(
+        &self,
+        kind: RefinementKind,
+        id: &str,
+    ) -> Result<Option<RefinementEntrySnapshot>, EvalModesError> {
+        match kind {
+            RefinementKind::PromptNote => Ok(self
+                .list_prompt_notes()?
+                .into_iter()
+                .find(|entry| entry.id == id)),
+            RefinementKind::Memory => Ok(self
+                .list_memory_entries()?
+                .into_iter()
+                .find(|entry| entry.id == id)),
+            RefinementKind::SkillDescription => {
+                let rel = skill_rel_path(id)?;
+                match read_utf8_optional(&self.managed_skills, &rel, MAX_STORE_FILE_BYTES)? {
+                    Some(text) => Ok(Some(parse_skill_file(&text, id))),
+                    None => Ok(None),
+                }
+            }
+            RefinementKind::SubagentSpec => {
+                let file = self.read_specs_file()?;
+                Ok(file.specs.get(id).cloned().map(spec_to_entry))
+            }
+        }
+    }
+
+    fn list_subagent_specs_unlocked(&self) -> Result<Vec<SubagentSpec>, EvalModesError> {
+        let file = self.read_specs_file()?;
+        Ok(file.specs.into_values().collect())
+    }
+
+    fn read_logical_file_unlocked(&self, key: &str) -> Result<Option<String>, EvalModesError> {
         let (store, rel) = parse_logical_file_key(key)?;
         read_utf8_optional(self.root_for(store), rel.as_str(), MAX_STORE_FILE_BYTES)
     }
 
-    pub(crate) fn write_logical_file(
+    fn write_logical_file_unlocked(
         &self,
         key: &str,
         content: Option<&str>,
@@ -263,7 +455,7 @@ impl RefinementStoreRoots {
         }
     }
 
-    pub(crate) fn write_entry(
+    fn write_entry_unlocked(
         &self,
         kind: RefinementKind,
         entry: &RefinementEntrySnapshot,
@@ -283,11 +475,7 @@ impl RefinementStoreRoots {
         }
     }
 
-    pub(crate) fn remove_entry(
-        &self,
-        kind: RefinementKind,
-        id: &str,
-    ) -> Result<(), EvalModesError> {
+    fn remove_entry_unlocked(&self, kind: RefinementKind, id: &str) -> Result<(), EvalModesError> {
         match kind {
             RefinementKind::PromptNote => self.remove_prompt_note(id),
             RefinementKind::Memory => self.remove_memory_entry(id),
@@ -339,7 +527,7 @@ impl RefinementStoreRoots {
         }
         notes.push(entry.clone());
         let updated = with_notes_block(existing.as_deref(), &notes)?;
-        self.write_logical_file("prompt_notes:AGENTS.md", updated.as_deref())
+        self.write_logical_file_unlocked("prompt_notes:AGENTS.md", updated.as_deref())
     }
 
     fn remove_prompt_note(&self, id: &str) -> Result<(), EvalModesError> {
@@ -354,7 +542,7 @@ impl RefinementStoreRoots {
         let mut notes = parse_notes_block(&text);
         notes.retain(|note| note.id != id);
         let updated = with_notes_block(Some(&text), &notes)?;
-        self.write_logical_file("prompt_notes:AGENTS.md", updated.as_deref())
+        self.write_logical_file_unlocked("prompt_notes:AGENTS.md", updated.as_deref())
     }
 
     fn list_memory_entries(&self) -> Result<Vec<RefinementEntrySnapshot>, EvalModesError> {
@@ -396,7 +584,7 @@ impl RefinementStoreRoots {
                 joined
             }
         };
-        self.write_logical_file("memory:learned.md", Some(&updated))
+        self.write_logical_file_unlocked("memory:learned.md", Some(&updated))
     }
 
     fn remove_memory_entry(&self, id: &str) -> Result<(), EvalModesError> {
@@ -411,11 +599,11 @@ impl RefinementStoreRoots {
             .collect();
         let next = kept.join("\n");
         if next.trim().is_empty() {
-            self.write_logical_file("memory:learned.md", None)
+            self.write_logical_file_unlocked("memory:learned.md", None)
         } else {
             let mut formatted = next;
             formatted.push('\n');
-            self.write_logical_file("memory:learned.md", Some(&formatted))
+            self.write_logical_file_unlocked("memory:learned.md", Some(&formatted))
         }
     }
 
@@ -478,14 +666,76 @@ impl RefinementStoreRoots {
             },
         );
         let serialized = render_specs_file(&file)?;
-        self.write_logical_file("state:subagent-specs.json", serialized.as_deref())
+        self.write_logical_file_unlocked("state:subagent-specs.json", serialized.as_deref())
     }
 
     fn remove_subagent_spec(&self, id: &str) -> Result<(), EvalModesError> {
         let mut file = self.read_specs_file()?;
         file.specs.remove(id);
         let serialized = render_specs_file(&file)?;
-        self.write_logical_file("state:subagent-specs.json", serialized.as_deref())
+        self.write_logical_file_unlocked("state:subagent-specs.json", serialized.as_deref())
+    }
+}
+
+fn open_confined_lock_file(state: &ConfinedRoot) -> Result<File, EvalModesError> {
+    for _ in 0..4 {
+        match state.open_file_readonly(REFINEMENT_LOCK_FILENAME) {
+            Ok(file) => return Ok(file),
+            Err(FsSafeError::NotFound { .. }) => {
+                match state.write_file_atomic(REFINEMENT_LOCK_FILENAME, b"", false, false) {
+                    Ok(()) | Err(FsSafeError::AlreadyExists { .. }) => {}
+                    Err(err) => return Err(EvalModesError::FsSafe(err)),
+                }
+            }
+            Err(err) => return Err(EvalModesError::FsSafe(err)),
+        }
+    }
+    state
+        .open_file_readonly(REFINEMENT_LOCK_FILENAME)
+        .map_err(EvalModesError::FsSafe)
+}
+
+fn try_lock_with_deadline(
+    lock_file: &File,
+    exclusive: bool,
+    timeout: Duration,
+) -> Result<(), EvalModesError> {
+    let started = Instant::now();
+    let mut poll = REFINEMENT_LOCK_INITIAL_POLL;
+    let mode = if exclusive { "exclusive" } else { "shared" };
+    loop {
+        let attempt = if exclusive {
+            lock_file.try_lock()
+        } else {
+            lock_file.try_lock_shared()
+        };
+        match attempt {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    return Err(EvalModesError::TimedOut(format!(
+                        "timed out after {timeout:?} waiting for {mode} refinement store lock `{REFINEMENT_LOCK_FILENAME}`"
+                    )));
+                }
+                let remaining = timeout.saturating_sub(elapsed);
+                thread::sleep(remaining.min(poll));
+                poll = poll.saturating_mul(2).min(REFINEMENT_LOCK_MAX_POLL);
+            }
+            Err(TryLockError::Error(source)) if source.kind() == io::ErrorKind::Interrupted => {
+                if started.elapsed() >= timeout {
+                    return Err(EvalModesError::TimedOut(format!(
+                        "timed out after {timeout:?} waiting for {mode} refinement store lock `{REFINEMENT_LOCK_FILENAME}`"
+                    )));
+                }
+            }
+            Err(TryLockError::Error(source)) => {
+                return Err(EvalModesError::io(
+                    format!("acquire {mode} OS lock on `{REFINEMENT_LOCK_FILENAME}`"),
+                    source,
+                ));
+            }
+        }
     }
 }
 
@@ -549,4 +799,35 @@ fn validate_skill_slug(slug: &str) -> Result<(), EvalModesError> {
 fn skill_rel_path(slug: &str) -> Result<String, EvalModesError> {
     validate_skill_slug(slug)?;
     Ok(format!("{slug}/{MANAGED_SKILL_FILENAME}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn confined_file_lock_times_out_while_held_and_succeeds_after_release() {
+        let temp = TempDir::new().unwrap();
+        let root = ConfinedRoot::open(temp.path()).unwrap();
+        let holder = open_confined_lock_file(&root).unwrap();
+        let contender = open_confined_lock_file(&root).unwrap();
+
+        try_lock_with_deadline(&holder, true, Duration::from_millis(100)).unwrap();
+
+        let exclusive_err =
+            try_lock_with_deadline(&contender, true, Duration::from_millis(25)).unwrap_err();
+        assert!(matches!(exclusive_err, EvalModesError::TimedOut(_)));
+
+        let shared_err =
+            try_lock_with_deadline(&contender, false, Duration::from_millis(25)).unwrap_err();
+        assert!(matches!(shared_err, EvalModesError::TimedOut(_)));
+
+        holder.unlock().unwrap();
+        drop(holder);
+
+        try_lock_with_deadline(&contender, true, Duration::from_millis(100)).unwrap();
+        contender.unlock().unwrap();
+    }
 }

@@ -26,8 +26,9 @@ pub use self::{
         is_base_system_prompt_id, parse_refinement_proposal, validate_refinement_op,
     },
     store::{
-        MANAGED_SKILL_FILENAME, MEMORY_NOTES_FILENAME, PROMPT_NOTES_FILENAME, RefinementStoreDirs,
-        RefinementStoreRoots, SUBAGENT_SPECS_FILENAME,
+        MANAGED_SKILL_FILENAME, MEMORY_NOTES_FILENAME, PROMPT_NOTES_FILENAME,
+        REFINEMENT_LOCK_FILENAME, RefinementStoreDirs, RefinementStoreRoots,
+        SUBAGENT_SPECS_FILENAME,
     },
     types::{
         AppliedRefinementOp, MAX_CONTENT_BYTES, MAX_CONVERSATION_TAIL_CHARS, MAX_ENTRY_ID_LEN,

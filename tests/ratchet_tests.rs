@@ -61,20 +61,21 @@ fn setup_approved_flow(
         )
         .unwrap();
 
-    RatchetController::apply_plan(
-        &mut state,
-        PlanOptions {
-            goal: Some(goal),
-            reps: Some(reps),
-            stop: Some(StopPolicy {
-                plateau: 2,
-                max_rounds: Some(10),
-            }),
-            command: None,
-            prices: BTreeMap::new(),
-        },
-    )
-    .unwrap();
+    controller
+        .apply_plan(
+            &mut state,
+            PlanOptions {
+                goal: Some(goal),
+                reps: Some(reps),
+                stop: Some(StopPolicy {
+                    plateau: 2,
+                    max_rounds: Some(10),
+                }),
+                command: None,
+                prices: BTreeMap::new(),
+            },
+        )
+        .unwrap();
     RatchetController::split_cases(&mut state, &make_case_ids(20), 0.5, 42).unwrap();
 
     for stage in [
@@ -471,24 +472,28 @@ fn ratchet_stage_hash_detects_dotfiles_rejects_symlinks_and_redacts_plan_command
         Some(ApprovalStageStatus::Stale { .. })
     ));
 
-    // `apply_plan` MUST redact pattern secrets immediately, and `approve_stage` + `save_state`
-    // MUST redact controller-registered literal secrets consistently with `check_approvals`.
-    RatchetController::apply_plan(
-        &mut state,
-        PlanOptions {
-            command: Some(
-                "python eval/harness/run.py --key=sk-test-plan-secret-0123456789 \
-                 --remote=https://ci:pass123@git.example/repo \
-                 --lit=super-secret-eval-token-9999 {variant} {flow_dir}"
-                    .to_owned(),
-            ),
-            ..PlanOptions::default()
-        },
-    )
-    .unwrap();
+    // `apply_plan` MUST redact both pattern secrets AND controller-registered literal secrets
+    // immediately so custom literals never survive in `state.command`, `preflight_variant`,
+    // persisted state, or plan digests.
+    controller
+        .apply_plan(
+            &mut state,
+            PlanOptions {
+                command: Some(
+                    "python eval/harness/run.py --key=sk-test-plan-secret-0123456789 \
+                     --remote=https://ci:pass123@git.example/repo \
+                     --lit=super-secret-eval-token-9999 {variant} {flow_dir}"
+                        .to_owned(),
+                ),
+                ..PlanOptions::default()
+            },
+        )
+        .unwrap();
     let in_mem_cmd = state.command.as_deref().unwrap();
     assert!(!in_mem_cmd.contains("sk-test-plan-secret-0123456789"));
     assert!(!in_mem_cmd.contains("ci:pass123"));
+    assert!(!in_mem_cmd.contains("super-secret-eval-token-9999"));
+    assert!(in_mem_cmd.contains("[REDACTED]"));
 
     controller
         .approve_stage(&mut state, RatchetStage::Grader)
@@ -496,6 +501,14 @@ fn ratchet_stage_hash_detects_dotfiles_rejects_symlinks_and_redacts_plan_command
     controller
         .approve_stage(&mut state, RatchetStage::Plan)
         .unwrap();
+    let preflight = controller.preflight_variant(&state, "baseline").unwrap();
+    assert!(!preflight.command.contains("sk-test-plan-secret-0123456789"));
+    assert!(!preflight.command.contains("ci:pass123"));
+    assert!(!preflight.command.contains("super-secret-eval-token-9999"));
+    assert!(preflight.command.contains("[REDACTED]"));
+    assert!(preflight.command.contains("baseline"));
+    assert!(preflight.command.contains(".oms/ratchet/prompt-tune"));
+
     let persisted_raw =
         std::fs::read_to_string(state_dir.path().join("prompt-tune/_state.json")).unwrap();
     assert!(!persisted_raw.contains("sk-test-plan-secret-0123456789"));
@@ -525,4 +538,113 @@ fn ratchet_stage_hash_detects_dotfiles_rejects_symlinks_and_redacts_plan_command
         let check_err = controller.check_approvals(&state).unwrap_err();
         assert!(matches!(check_err, EvalModesError::InvalidArgument(_)));
     }
+}
+
+#[test]
+fn ratchet_apply_plan_and_preflight_scrub_custom_registered_literals() {
+    let workspace = TempDir::new().unwrap();
+    let state_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(workspace.path().join("eval/cases")).unwrap();
+    std::fs::create_dir_all(workspace.path().join("eval/harness")).unwrap();
+    std::fs::create_dir_all(workspace.path().join("prompts")).unwrap();
+    std::fs::write(
+        workspace.path().join("eval/cases/cases.jsonl"),
+        "{\"id\":\"c1\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("eval/harness/grader.py"),
+        "def grade(x): return True\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.path().join("prompts/system.md"), "initial\n").unwrap();
+
+    // Use opaque custom literals that do NOT match any built-in secret prefix or assignment key.
+    let primary_literal = "opaque-canary-alpha-987654321";
+    let secondary_literal = "opaque-canary-beta-123456789";
+    let controller = RatchetController::open(workspace.path(), state_dir.path())
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)))
+        .with_redactor(EvalRedactor::new(vec![
+            primary_literal.to_owned(),
+            secondary_literal.to_owned(),
+        ]));
+
+    let mut state = controller
+        .init_flow(
+            "custom-redact",
+            InitFlowOptions {
+                cases_paths: vec![RelativeResourcePath::parse("eval/cases").unwrap()],
+                harness_paths: vec![RelativeResourcePath::parse("eval/harness").unwrap()],
+                change_paths: vec![RelativeResourcePath::parse("prompts/system.md").unwrap()],
+                off_limits: Vec::new(),
+                command: None,
+            },
+        )
+        .unwrap();
+
+    // Apply plan with custom literal in command (note: neither `save_state` nor `approve_stage`
+    // has run yet, so `apply_plan` itself MUST scrub `state.command`).
+    controller
+        .apply_plan(
+            &mut state,
+            PlanOptions {
+                goal: Some(RatchetGoal {
+                    target: "score".to_owned(),
+                    direction: Direction::Higher,
+                    hold: Vec::new(),
+                    directions: BTreeMap::new(),
+                }),
+                reps: Some(1),
+                stop: Some(StopPolicy {
+                    plateau: 2,
+                    max_rounds: Some(5),
+                }),
+                command: Some(format!(
+                    "python eval/harness/run.py --arg {primary_literal} {{variant}} {{flow_dir}}"
+                )),
+                prices: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+    let applied_cmd = state.command.as_deref().unwrap();
+    assert!(
+        !applied_cmd.contains(primary_literal),
+        "apply_plan leaked custom literal into state.command: {applied_cmd}"
+    );
+    assert!(applied_cmd.contains("[REDACTED]"));
+
+    RatchetController::split_cases(&mut state, &make_case_ids(8), 0.5, 7).unwrap();
+    for stage in [
+        RatchetStage::Inputs,
+        RatchetStage::Grader,
+        RatchetStage::Plan,
+    ] {
+        controller.approve_stage(&mut state, stage).unwrap();
+    }
+
+    let preflight = controller.preflight_variant(&state, "baseline").unwrap();
+    assert!(
+        !preflight.command.contains(primary_literal),
+        "preflight_variant leaked custom literal: {}",
+        preflight.command
+    );
+    assert_eq!(
+        preflight.command,
+        "python eval/harness/run.py --arg [REDACTED] baseline .oms/ratchet/custom-redact"
+    );
+
+    // Defense-in-depth: even if `state.command` already carried a newly registered custom literal
+    // from an earlier unredacted state (matching the approved redacted plan digest),
+    // `preflight_variant` MUST still scrub it before returning.
+    state.command = Some(format!(
+        "python eval/harness/run.py --arg {secondary_literal} {{variant}} {{flow_dir}}"
+    ));
+    let defense_preflight = controller.preflight_variant(&state, "baseline").unwrap();
+    assert!(!defense_preflight.command.contains(secondary_literal));
+    assert_eq!(
+        defense_preflight.command,
+        "python eval/harness/run.py --arg [REDACTED] baseline .oms/ratchet/custom-redact"
+    );
 }
