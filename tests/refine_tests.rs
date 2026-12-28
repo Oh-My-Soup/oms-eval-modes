@@ -971,3 +971,105 @@ fn refinement_lock_file_rejects_symlink_fail_closed() {
         "do-not-touch"
     );
 }
+
+#[test]
+fn refinement_apply_restores_earlier_file_mutations_on_mid_pass_read_error() {
+    let temp = TempDir::new().unwrap();
+    let dirs = RefinementStoreDirs::under(temp.path());
+    let roots = RefinementStoreRoots::open(&dirs).unwrap();
+    let clock = FixedClock::new(1_700_000_000_000);
+    let redactor = EvalRedactor::default();
+
+    let original_agents = "# Project Rules\n\nOriginal intact rules.\n";
+    std::fs::write(dirs.prompt_notes_dir.join("AGENTS.md"), original_agents).unwrap();
+
+    // Seed an initial valid pass so we also verify byte-exact rollback chain stays unbroken.
+    let pass1 = apply_and_snapshot(
+        &roots,
+        &RefinementProposal {
+            summary: "Seed baseline note".to_owned(),
+            rationale: "Initial valid pass".to_owned(),
+            expected_outcome: None,
+            ops: vec![RefinementOp {
+                action: RefinementAction::Add,
+                kind: RefinementKind::PromptNote,
+                id: Some("seed-note".to_owned()),
+                title: Some("Seed Note".to_owned()),
+                content: Some("Keep seed note.".to_owned()),
+                model: None,
+                reason: None,
+            }],
+        },
+        RefinementTrigger::Manual,
+        &clock,
+        &redactor,
+    )
+    .unwrap();
+
+    let before_agents = std::fs::read_to_string(dirs.prompt_notes_dir.join("AGENTS.md")).unwrap();
+    let before_log = std::fs::read_to_string(dirs.state_dir.join("refinements.jsonl")).unwrap();
+
+    // Corrupt `subagent-specs.json` so op 2 fails on `txn.read_entry` AFTER op 1 writes AGENTS.md.
+    let corrupt_specs = "{not-valid-json";
+    std::fs::write(dirs.state_dir.join("subagent-specs.json"), corrupt_specs).unwrap();
+
+    let failing_multi_op = RefinementProposal {
+        summary: "Mutate AGENTS.md then fail reading corrupt subagent-specs.json".to_owned(),
+        rationale: "Mid-pass read error atomicity regression".to_owned(),
+        expected_outcome: None,
+        ops: vec![
+            RefinementOp {
+                action: RefinementAction::Add,
+                kind: RefinementKind::PromptNote,
+                id: Some("transient-note".to_owned()),
+                title: Some("Transient Note".to_owned()),
+                content: Some("Must be rolled back when op 2 fails.".to_owned()),
+                model: None,
+                reason: None,
+            },
+            RefinementOp {
+                action: RefinementAction::Add,
+                kind: RefinementKind::SubagentSpec,
+                id: Some("broken-spec".to_owned()),
+                title: Some("Broken Spec".to_owned()),
+                content: Some("Triggers corrupt JSON read error.".to_owned()),
+                model: None,
+                reason: None,
+            },
+        ],
+    };
+
+    let err = apply_and_snapshot(
+        &roots,
+        &failing_multi_op,
+        RefinementTrigger::AutoCompact,
+        &clock,
+        &redactor,
+    )
+    .unwrap_err();
+    assert!(matches!(err, EvalModesError::Serialization(_)));
+
+    // Op 1's mutation to AGENTS.md MUST be completely undone; audit log and corrupt specs stay
+    // untouched.
+    assert_eq!(
+        std::fs::read_to_string(dirs.prompt_notes_dir.join("AGENTS.md")).unwrap(),
+        before_agents
+    );
+    assert_eq!(
+        std::fs::read_to_string(dirs.state_dir.join("refinements.jsonl")).unwrap(),
+        before_log
+    );
+    assert_eq!(
+        std::fs::read_to_string(dirs.state_dir.join("subagent-specs.json")).unwrap(),
+        corrupt_specs
+    );
+
+    // Because AGENTS.md was restored byte-for-byte, rolling back `pass1` STILL takes the
+    // byte-exact restore path cleanly.
+    let rollback = rollback_refinement(&roots, &pass1.id, &clock, &redactor).unwrap();
+    assert!(rollback.summary.contains("byte-exact file restore"));
+    assert_eq!(
+        std::fs::read_to_string(dirs.prompt_notes_dir.join("AGENTS.md")).unwrap(),
+        original_agents
+    );
+}

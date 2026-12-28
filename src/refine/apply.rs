@@ -214,8 +214,34 @@ fn apply_and_snapshot_locked(
     // Revalidate proposal structure and base-system-prompt immutability BEFORE any disk I/O.
     validate_proposal_structure(proposal)?;
 
-    let mut applied_ops = Vec::with_capacity(proposal.ops.len());
     let mut before_files: BTreeMap<String, Option<String>> = BTreeMap::new();
+    match apply_ops_and_append_locked(
+        txn,
+        proposal,
+        trigger,
+        rollback_of,
+        clock,
+        redactor,
+        &mut before_files,
+    ) {
+        Ok(entry) => Ok(entry),
+        Err(err) => {
+            restore_captured_files(txn, &before_files);
+            Err(err)
+        }
+    }
+}
+
+fn apply_ops_and_append_locked(
+    txn: &RefinementStoreTxn<'_>,
+    proposal: &RefinementProposal,
+    trigger: RefinementTrigger,
+    rollback_of: Option<String>,
+    clock: &dyn Clock,
+    redactor: &EvalRedactor,
+    before_files: &mut BTreeMap<String, Option<String>>,
+) -> Result<RefinementLogEntry, EvalModesError> {
+    let mut applied_ops = Vec::with_capacity(proposal.ops.len());
     let mut touched_keys: BTreeSet<String> = BTreeSet::new();
 
     for op in &proposal.ops {
@@ -246,7 +272,6 @@ fn apply_and_snapshot_locked(
         if let Err(err) = validate_refinement_op(op, &normalized_id, before.as_ref()) {
             // Base system prompt immutability is a hard security violation: abort whole pass.
             if matches!(err, EvalModesError::BasePromptImmutable(_)) {
-                restore_captured_files(txn, &before_files);
                 return Err(err);
             }
             applied_ops.push(AppliedRefinementOp {
@@ -270,24 +295,19 @@ fn apply_and_snapshot_locked(
 
         let clean_reason = op.reason.as_deref().map(|val| redactor.redact_text(val));
         match op.action {
-            RefinementAction::Remove => match txn.remove_entry(op.kind, &normalized_id) {
-                Ok(()) => {
-                    applied_ops.push(AppliedRefinementOp {
-                        action: op.action,
-                        kind: op.kind,
-                        id: normalized_id,
-                        applied: true,
-                        error: None,
-                        reason: clean_reason,
-                        before,
-                        after: None,
-                    });
-                }
-                Err(err) => {
-                    restore_captured_files(txn, &before_files);
-                    return Err(err);
-                }
-            },
+            RefinementAction::Remove => {
+                txn.remove_entry(op.kind, &normalized_id)?;
+                applied_ops.push(AppliedRefinementOp {
+                    action: op.action,
+                    kind: op.kind,
+                    id: normalized_id,
+                    applied: true,
+                    error: None,
+                    reason: clean_reason,
+                    before,
+                    after: None,
+                });
+            }
             RefinementAction::Add | RefinementAction::Update => {
                 let after = RefinementEntrySnapshot {
                     id: normalized_id.clone(),
@@ -308,10 +328,7 @@ fn apply_and_snapshot_locked(
                         .map(|val| redactor.redact_and_sanitize_text(val))
                         .or_else(|| before.as_ref().and_then(|prev| prev.model.clone())),
                 };
-                if let Err(err) = txn.write_entry(op.kind, &after) {
-                    restore_captured_files(txn, &before_files);
-                    return Err(err);
-                }
+                txn.write_entry(op.kind, &after)?;
                 applied_ops.push(AppliedRefinementOp {
                     action: op.action,
                     kind: op.kind,
@@ -347,13 +364,7 @@ fn apply_and_snapshot_locked(
         );
     }
 
-    let existing_ids = match txn.existing_log_ids() {
-        Ok(ids) => ids,
-        Err(err) => {
-            restore_captured_files(txn, &before_files);
-            return Err(err);
-        }
-    };
+    let existing_ids = txn.existing_log_ids()?;
     let now = clock.now_unix_ms();
     let entry = RefinementLogEntry {
         id: next_unique_pass_id(&existing_ids, now),
@@ -370,11 +381,7 @@ fn apply_and_snapshot_locked(
         rollback_of,
     };
 
-    if let Err(err) = txn.append_log(&entry) {
-        restore_captured_files(txn, &before_files);
-        return Err(err);
-    }
-
+    txn.append_log(&entry)?;
     Ok(entry)
 }
 
