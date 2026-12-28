@@ -1,0 +1,102 @@
+[package]
+name = "oms-eval-modes"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-eval-modes"
+description = "Opt-in eval hillclimbing (ratchet), precise stop middleware, continual refinement harness, and Skillshare registry installer for OMS"
+
+[features]
+default = ["precise", "ratchet", "refine", "skillshare"]
+precise = ["dep:async-trait", "dep:serde", "dep:serde_json", "dep:tokio"]
+ratchet = ["dep:oms-platform-user", "dep:serde", "dep:serde_json", "dep:sha2"]
+refine = ["dep:async-trait", "dep:oms-platform-user", "dep:serde", "dep:serde_json"]
+skillshare = [
+    "dep:async-trait",
+    "dep:base64",
+    "dep:flate2",
+    "dep:oms-platform-user",
+    "dep:semver",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:tokio",
+    "dep:url",
+]
+
+[dependencies]
+async-trait = { version = "0.1", optional = true }
+base64 = { version = "0.22", optional = true }
+flate2 = { version = "1", optional = true }
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
+oms-platform-user = { path = "../oms-platform/crates/oms-platform-user", optional = true }
+oms-redaction-kernel = { path = "../oms-engine/crates/oms-redaction-kernel" }
+oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
+semver = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+subtle = { version = "2", optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["net", "sync", "time"], optional = true }
+url = { version = "2", optional = true }
+
+[dev-dependencies]
+async-trait = "0.1"
+flate2 = "1"
+semver = "1"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "ratchet_tests"
+required-features = ["ratchet"]
+
+[[test]]
+name = "precise_tests"
+required-features = ["precise"]
+
+[[test]]
+name = "refine_tests"
+required-features = ["refine"]
+
+[[test]]
+name = "skillshare_tests"
+required-features = ["skillshare"]
+
+[lints.rust]
+unreachable_pub = "warn"
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+let_underscore_must_use = "warn"
+min_ident_chars = "warn"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+mod_module_files = "warn"
+must_use_candidate = "allow"
+panic = "warn"
+pedantic = { level = "warn", priority = -1 }
+print_stderr = "warn"
+print_stdout = "warn"
+renamed_function_params = "warn"
+return_self_not_must_use = "allow"
+same_name_method = "warn"
+string_slice = "warn"
+todo = "warn"
+too_many_lines = "allow"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+unwrap_used = "warn"
